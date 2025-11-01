@@ -9,8 +9,9 @@ import (
 
 	"github.com/atotto/clipboard"
 	"github.com/chainguard-dev/dfc/pkg/dfc"
-	"github.com/charmbracelet/bubbles/filepicker"
+	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textarea"
+	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -23,7 +24,7 @@ type state int
 
 const (
 	stateMenu state = iota
-	stateFilePicker
+	stateFileInput
 	stateConverter
 )
 
@@ -108,7 +109,7 @@ type model struct {
 	menuItems  []string
 
 	// File picker
-	filePicker filepicker.Model
+	fileInput textinput.Model
 
 	// Converter
 	leftEditor textarea.Model
@@ -175,17 +176,19 @@ func initialModel() model {
 		"☕ Java Example",
 	}
 
-	// File picker with autocomplete
-	fp := filepicker.New()
-	fp.AllowedTypes = []string{".dockerfile", "Dockerfile", ".txt"}
-	fp.CurrentDirectory, _ = os.Getwd()
-	fp.ShowHidden = false
+	fi := textinput.New()
+	fi.Placeholder = "/path/to/Dockerfile"
+	fi.Focus()
+	fi.CharLimit = 256
+	fi.Width = 50
 
 	// Text editor
 	ta := textarea.New()
 	ta.ShowLineNumbers = true
 	ta.Focus()
 
+	ta.KeyMap.LineNext = key.NewBinding(key.WithKeys("down"))
+	ta.KeyMap.LinePrevious = key.NewBinding(key.WithKeys("up"))
 	// Viewport
 	vp := viewport.New(50, 20)
 
@@ -193,7 +196,7 @@ func initialModel() model {
 		state:      stateMenu,
 		menuItems:  items,
 		menuCursor: 0,
-		filePicker: fp,
+		fileInput:  fi,
 		leftEditor: ta,
 		rightView:  vp,
 		focusLeft:  true,
@@ -203,7 +206,6 @@ func initialModel() model {
 func (m model) Init() tea.Cmd {
 	return tea.Batch(
 		textarea.Blink,
-		m.filePicker.Init(),
 	)
 }
 
@@ -268,8 +270,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m.state {
 	case stateMenu:
 		return m.updateMenu(msg)
-	case stateFilePicker:
-		return m.updateFilePicker(msg)
+	case stateFileInput:
+		return m.updateFileInput(msg)
 	case stateConverter:
 		return m.updateConverter(msg)
 	}
@@ -296,7 +298,7 @@ func (m model) updateMenu(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "enter":
 			if m.menuCursor == 0 {
 				// Try your own file - open file picker
-				m.state = stateFilePicker
+				m.state = stateFileInput
 				return m, nil
 			}
 
@@ -329,7 +331,7 @@ func (m model) updateMenu(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m model) updateFilePicker(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (m model) updateFileInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 
 	switch msg := msg.(type) {
@@ -339,7 +341,15 @@ func (m model) updateFilePicker(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case "esc":
 			m.state = stateMenu
+			m.fileInput.SetValue("")
 			return m, nil
+		case "enter":
+			path := strings.TrimSpace(m.fileInput.Value())
+			if path != "" {
+				m.state = stateConverter
+				m.statusMsg = "Loading: " + filepath.Base(path)
+				return m, loadFile(path)
+			}
 		}
 
 	case tea.WindowSizeMsg:
@@ -347,18 +357,9 @@ func (m model) updateFilePicker(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 	}
 
-	m.filePicker, cmd = m.filePicker.Update(msg)
-
-	// Check if file was selected
-	if didSelect, path := m.filePicker.DidSelectFile(msg); didSelect {
-		m.state = stateConverter
-		m.statusMsg = "Loading: " + filepath.Base(path)
-		return m, loadFile(path)
-	}
-
+	m.fileInput, cmd = m.fileInput.Update(msg)
 	return m, cmd
 }
-
 func (m model) updateConverter(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
@@ -465,8 +466,8 @@ func (m model) View() string {
 	switch m.state {
 	case stateMenu:
 		return m.viewMenu()
-	case stateFilePicker:
-		return m.viewFilePicker()
+	case stateFileInput:
+		return m.viewFileInput()
 	case stateConverter:
 		return m.viewConverter()
 	}
@@ -511,15 +512,23 @@ func (m model) viewMenu() string {
 	)
 }
 
-func (m model) viewFilePicker() string {
-	header := lipgloss.NewStyle().
-		Bold(true).
-		Foreground(lipgloss.Color("212")).
-		Render("📁 Select Dockerfile\n\n")
+func (m model) viewFileInput() string {
+	title := "Enter Dockerfile path:"
 
-	help := helpStyle.Render("\n\nenter: select • esc: back to menu • /: search")
+	content := lipgloss.JoinVertical(
+		lipgloss.Left,
+		title,
+		"",
+		m.fileInput.View(),
+		"",
+		helpStyle.Render("enter: load • esc: back • ctrl+c: quit"),
+	)
 
-	return header + m.filePicker.View() + help
+	return lipgloss.Place(
+		m.width, m.height,
+		lipgloss.Center, lipgloss.Center,
+		content,
+	)
 }
 
 func (m model) viewConverter() string {
@@ -538,12 +547,22 @@ func (m model) viewConverter() string {
 	} else {
 		rightStyle = focusedBorder
 	}
+	/*
+		leftPane := leftStyle.
+			Width(paneWidth).
+			Render(m.leftEditor.View())
+	*/
 
 	leftPane := leftStyle.
 		Width(paneWidth).
 		Height(m.height - 7).
 		Render(m.leftEditor.View())
 
+		/*
+			rightPane := rightStyle.
+			Width(paneWidth).
+			Render(m.rightView.View())
+		*/
 	rightPane := rightStyle.
 		Width(paneWidth).
 		Height(m.height - 7).
